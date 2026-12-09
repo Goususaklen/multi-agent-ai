@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
@@ -23,6 +24,7 @@ app.add_middleware(
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=os.environ.get("OPENROUTER_API_KEY", ""),
+    timeout=35.0,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -32,8 +34,9 @@ USE_FREE_MODELS = os.environ.get("USE_FREE_MODELS", "true").lower() == "true"
 
 MODELS = {
     "orchestrator": "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "website": "qwen/qwen3-coder:free" if USE_FREE_MODELS else "moonshotai/kimi-k3.1-pro",
-    "ppt_pdf": "deepseek/deepseek-v4.1-flash:free" if USE_FREE_MODELS else "deepseek/deepseek-v4.1-flash",
+    "website": "nvidia/nemotron-3.5-super-vl:free" if USE_FREE_MODELS else "moonshotai/kimi-k3.1-pro",
+    "ppt_pdf": "google/gemma-4-31b-it:free" if USE_FREE_MODELS else "deepseek/deepseek-v4.1-flash",
+    "fallback": "openrouter/free",
 }
 
 class BuildRequest(BaseModel):
@@ -47,6 +50,37 @@ def strip_fences(text: str) -> str:
             lines = lines[:-1]
         return "\n".join(lines).strip()
     return text
+
+def extract_json(text: str) -> dict:
+    cleaned = strip_fences(text)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+async def call_ai(model: str, messages: list[dict], json_mode: bool = False) -> str:
+    models_to_try = [model, MODELS["fallback"]] if USE_FREE_MODELS else [model]
+    last_err = None
+    for m in models_to_try:
+        try:
+            kwargs = {
+                "model": m,
+                "messages": messages,
+                "extra_body": {"reasoning": {"enabled": False}},
+            }
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            res = await client.chat.completions.create(**kwargs)
+            content = res.choices[0].message.content
+            if content and content.strip():
+                return content
+        except Exception as e:
+            last_err = e
+            continue
+    raise HTTPException(status_code=502, detail=f"OpenRouter error: {last_err}")
 
 def build_pptx(slide_data: dict, file_path: Path) -> None:
     prs = Presentation()
@@ -106,56 +140,64 @@ def download_file(filename: str):
 async def generate(req: BuildRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
-    plan_res = await client.chat.completions.create(
-        model=MODELS["orchestrator"],
-        messages=[
-            {"role": "system", "content": "Classify the user request into 'website', 'ppt', or 'pdf' and write a detailed instruction. Return ONLY valid JSON: {\"type\": \"website|ppt|pdf\", \"instruction\": \"...\"}"},
-            {"role": "user", "content": req.prompt},
-        ],
-        response_format={"type": "json_object"},
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-    )
-    plan = json.loads(plan_res.choices[0].message.content)
-    task_type = plan.get("type", "website")
-    instruction = plan.get("instruction", req.prompt)
-    file_id = uuid.uuid4().hex[:10]
+    if not os.environ.get("OPENROUTER_API_KEY"):
+        raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is missing in Render")
 
-    if task_type == "website":
-        res = await client.chat.completions.create(
-            model=MODELS["website"],
-            messages=[
-                {"role": "system", "content": "Return a complete, single-file responsive HTML document with embedded CSS and JS. Output ONLY raw HTML with no markdown fences."},
+    try:
+        plan_raw = await call_ai(
+            MODELS["orchestrator"],
+            [
+                {"role": "system", "content": "Classify the request into 'website', 'ppt', or 'pdf' and write a clear instruction. Return ONLY valid JSON: {\"type\": \"website|ppt|pdf\", \"instruction\": \"...\"}"},
+                {"role": "user", "content": req.prompt},
+            ],
+            json_mode=True,
+        )
+        plan = extract_json(plan_raw)
+        task_type = plan.get("type", "website")
+        instruction = plan.get("instruction", req.prompt)
+        file_id = uuid.uuid4().hex[:10]
+
+        if task_type == "website":
+            html_raw = await call_ai(
+                MODELS["website"],
+                [
+                    {"role": "system", "content": "Return a complete, single-file responsive HTML document with embedded CSS and JS. Output ONLY raw HTML with no markdown fences."},
+                    {"role": "user", "content": instruction},
+                ],
+            )
+            html_code = strip_fences(html_raw)
+            filename = f"site_{file_id}.html"
+            (OUTPUT_DIR / filename).write_text(html_code, encoding="utf-8")
+            return {"task_type": "website", "html": html_code, "download_url": f"/download/{filename}"}
+
+        if task_type == "ppt":
+            ppt_raw = await call_ai(
+                MODELS["ppt_pdf"],
+                [
+                    {"role": "system", "content": "Generate presentation content as ONLY valid JSON: {\"title\": \"...\", \"subtitle\": \"...\", \"slides\": [{\"heading\": \"...\", \"bullets\": [\"...\"]}]}"},
+                    {"role": "user", "content": instruction},
+                ],
+                json_mode=True,
+            )
+            slide_data = extract_json(ppt_raw)
+            filename = f"deck_{file_id}.pptx"
+            build_pptx(slide_data, OUTPUT_DIR / filename)
+            return {"task_type": "ppt", "slides": slide_data, "download_url": f"/download/{filename}"}
+
+        pdf_raw = await call_ai(
+            MODELS["ppt_pdf"],
+            [
+                {"role": "system", "content": "Generate document content as ONLY valid JSON: {\"title\": \"...\", \"sections\": [{\"heading\": \"...\", \"body\": \"...\"}]}"},
                 {"role": "user", "content": instruction},
             ],
+            json_mode=True,
         )
-        html_code = strip_fences(res.choices[0].message.content)
-        filename = f"site_{file_id}.html"
-        (OUTPUT_DIR / filename).write_text(html_code, encoding="utf-8")
-        return {"task_type": "website", "html": html_code, "download_url": f"/download/{filename}"}
+        doc_data = extract_json(pdf_raw)
+        filename = f"doc_{file_id}.pdf"
+        build_pdf(doc_data, OUTPUT_DIR / filename)
+        return {"task_type": "pdf", "download_url": f"/download/{filename}"}
 
-    if task_type == "ppt":
-        res = await client.chat.completions.create(
-            model=MODELS["ppt_pdf"],
-            messages=[
-                {"role": "system", "content": "Generate presentation content as ONLY valid JSON: {\"title\": \"...\", \"subtitle\": \"...\", \"slides\": [{\"heading\": \"...\", \"bullets\": [\"...\"]}]}"},
-                {"role": "user", "content": instruction},
-            ],
-            response_format={"type": "json_object"},
-        )
-        slide_data = json.loads(res.choices[0].message.content)
-        filename = f"deck_{file_id}.pptx"
-        build_pptx(slide_data, OUTPUT_DIR / filename)
-        return {"task_type": "ppt", "slides": slide_data, "download_url": f"/download/{filename}"}
-
-    res = await client.chat.completions.create(
-        model=MODELS["ppt_pdf"],
-        messages=[
-            {"role": "system", "content": "Generate document content as ONLY valid JSON: {\"title\": \"...\", \"sections\": [{\"heading\": \"...\", \"body\": \"...\"}]}"},
-            {"role": "user", "content": instruction},
-        ],
-        response_format={"type": "json_object"},
-    )
-    doc_data = json.loads(res.choices[0].message.content)
-    filename = f"doc_{file_id}.pdf"
-    build_pdf(doc_data, OUTPUT_DIR / filename)
-    return {"task_type": "pdf", "download_url": f"/download/{filename}"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
