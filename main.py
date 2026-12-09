@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from openai import AsyncOpenAI
 from pptx import Presentation
 from pptx.util import Inches, Pt
+from pptx.dml.color import RGBColor
 from fpdf import FPDF
 
 app = FastAPI(title="Multi-Agent AI Builder API")
@@ -86,20 +87,77 @@ def build_pptx(slide_data: dict, file_path: Path) -> None:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
-    title_slide = prs.slides.add_slide(prs.slide_layouts[0])
-    title_slide.shapes.title.text = slide_data.get("title", "Presentation")
-    if len(title_slide.placeholders) > 1:
-        title_slide.placeholders[1].text = slide_data.get("subtitle", "")
-    for slide_info in slide_data.get("slides", []):
-        slide = prs.slides.add_slide(prs.slide_layouts[1])
-        slide.shapes.title.text = slide_info.get("heading", "")
-        body = slide.placeholders[1].text_frame
-        body.clear()
-        for idx, bullet in enumerate(slide_info.get("bullets", [])):
-            p = body.paragraphs[0] if idx == 0 else body.add_paragraph()
-            p.text = str(bullet)
-            p.font.size = Pt(20)
-            p.space_after = Pt(12)
+    blank = prs.slide_layouts[6]
+
+    BG = RGBColor(15, 23, 42)
+    CARD = RGBColor(30, 41, 59)
+    ACCENT = RGBColor(56, 189, 248)
+    WHITE = RGBColor(248, 250, 252)
+    MUTED = RGBColor(148, 163, 184)
+
+    # Slide 1: Hero Title Slide
+    s0 = prs.slides.add_slide(blank)
+    s0.background.fill.solid()
+    s0.background.fill.fore_color.rgb = BG
+    bar0 = s0.shapes.add_shape(1, Inches(0.9), Inches(2.2), Inches(1.2), Inches(0.08))
+    bar0.fill.solid()
+    bar0.fill.fore_color.rgb = ACCENT
+    bar0.line.fill.background()
+
+    tb = s0.shapes.add_textbox(Inches(0.9), Inches(2.5), Inches(11.5), Inches(3.2))
+    tf = tb.text_frame
+    tf.word_wrap = True
+    p_title = tf.paragraphs[0]
+    p_title.text = slide_data.get("title", "Presentation")
+    p_title.font.size = Pt(42)
+    p_title.font.bold = True
+    p_title.font.color.rgb = WHITE
+
+    p_sub = tf.add_paragraph()
+    p_sub.text = slide_data.get("subtitle", "")
+    p_sub.font.size = Pt(22)
+    p_sub.font.color.rgb = MUTED
+    p_sub.space_before = Pt(16)
+
+    # Content Slides (skip any accidental duplicate title slide)
+    slides = [
+        s for s in slide_data.get("slides", [])
+        if "title slide" not in s.get("heading", "").lower()
+    ]
+    for idx, slide_info in enumerate(slides, start=2):
+        s = prs.slides.add_slide(blank)
+        s.background.fill.solid()
+        s.background.fill.fore_color.rgb = BG
+
+        top_bar = s.shapes.add_shape(1, Inches(0), Inches(0), Inches(13.333), Inches(0.08))
+        top_bar.fill.solid()
+        top_bar.fill.fore_color.rgb = ACCENT
+        top_bar.line.fill.background()
+
+        hdr = s.shapes.add_textbox(Inches(0.8), Inches(0.55), Inches(11.7), Inches(1.0))
+        htf = hdr.text_frame
+        htf.word_wrap = True
+        hp = htf.paragraphs[0]
+        hp.text = slide_info.get("heading", "")
+        hp.font.size = Pt(30)
+        hp.font.bold = True
+        hp.font.color.rgb = ACCENT
+
+        card = s.shapes.add_shape(1, Inches(0.8), Inches(1.7), Inches(11.7), Inches(5.0))
+        card.fill.solid()
+        card.fill.fore_color.rgb = CARD
+        card.line.fill.background()
+
+        btb = s.shapes.add_textbox(Inches(1.1), Inches(2.0), Inches(11.1), Inches(4.4))
+        btf = btb.text_frame
+        btf.word_wrap = True
+        for b_idx, bullet in enumerate(slide_info.get("bullets", [])):
+            bp = btf.paragraphs[0] if b_idx == 0 else btf.add_paragraph()
+            bp.text = f"•  {bullet}"
+            bp.font.size = Pt(20)
+            bp.font.color.rgb = WHITE
+            bp.space_after = Pt(14)
+
     prs.save(str(file_path))
 
 def build_pdf(doc_data: dict, file_path: Path) -> None:
@@ -174,7 +232,7 @@ async def generate(req: BuildRequest):
             ppt_raw = await call_ai(
                 MODELS["ppt_pdf"],
                 [
-                    {"role": "system", "content": "Generate presentation content as ONLY valid JSON: {\"title\": \"...\", \"subtitle\": \"...\", \"slides\": [{\"heading\": \"...\", \"bullets\": [\"...\"]}]}"},
+                    {"role": "system", "content": "Generate presentation content as ONLY valid JSON (do NOT include a Title Slide inside slides[] and never use [Your Name] placeholders): {\"title\": \"...\", \"subtitle\": \"...\", \"slides\": [{\"heading\": \"...\", \"bullets\": [\"...\"]}]}"},
                     {"role": "user", "content": instruction},
                 ],
                 json_mode=True,
