@@ -1,6 +1,9 @@
+import io
 import json
 import os
 import re
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
@@ -10,7 +13,6 @@ from pydantic import BaseModel
 from openai import AsyncOpenAI
 from pptx import Presentation
 from pptx.util import Inches, Pt
-from pptx.dml.color import RGBColor
 from pptx.dml.color import RGBColor
 from fpdf import FPDF
 
@@ -26,7 +28,7 @@ app.add_middleware(
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=os.environ.get("OPENROUTER_API_KEY", ""),
-    timeout=35.0,
+    timeout=40.0,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -41,8 +43,42 @@ MODELS = {
     "fallback": "openrouter/free",
 }
 
+THEMES = {
+    "dark_navy": {
+        "name": "Dark Cyber Navy",
+        "bg": (15, 23, 42), "card": (30, 41, 59), "accent": (56, 189, 248),
+        "text": (248, 250, 252), "muted": (148, 163, 184),
+        "hex_bg": "#0f172a", "hex_card": "#1e293b", "hex_accent": "#38bdf8", "hex_text": "#f8fafc",
+    },
+    "corporate_light": {
+        "name": "Clean Corporate Light",
+        "bg": (248, 250, 252), "card": (255, 255, 255), "accent": (37, 99, 235),
+        "text": (15, 23, 42), "muted": (71, 85, 105),
+        "hex_bg": "#f8fafc", "hex_card": "#ffffff", "hex_accent": "#2563eb", "hex_text": "#0f172a",
+    },
+    "emerald_nature": {
+        "name": "Emerald Nature",
+        "bg": (6, 44, 34), "card": (14, 65, 51), "accent": (52, 211, 153),
+        "text": (236, 253, 245), "muted": (167, 243, 208),
+        "hex_bg": "#062c22", "hex_card": "#0e4133", "hex_accent": "#34d399", "hex_text": "#ecfdf5",
+    },
+    "sunset_gold": {
+        "name": "Royal Sunset Gold",
+        "bg": (28, 18, 36), "card": (48, 30, 61), "accent": (251, 191, 36),
+        "text": (254, 249, 195), "muted": (216, 180, 254),
+        "hex_bg": "#1c1224", "hex_card": "#301e3d", "hex_accent": "#fbbf24", "hex_text": "#fef9c3",
+    },
+    "monochrome": {
+        "name": "Minimal Monochrome",
+        "bg": (24, 24, 27), "card": (39, 39, 42), "accent": (228, 228, 231),
+        "text": (250, 250, 250), "muted": (161, 161, 170),
+        "hex_bg": "#18181b", "hex_card": "#27272a", "hex_accent": "#e4e4e7", "hex_text": "#fafafa",
+    },
+}
+
 class BuildRequest(BaseModel):
     prompt: str
+    theme: str = "auto"
 
 def strip_fences(text: str) -> str:
     text = text.strip()
@@ -63,7 +99,51 @@ def extract_json(text: str) -> dict:
             return json.loads(match.group(0))
         raise
 
-async def call_ai(model: str, messages: list[dict], json_mode: bool = False) -> str:
+def fetch_real_photo_url(query: str) -> str | None:
+    try:
+        q = urllib.parse.quote(query)
+        api_url = (
+            "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
+            f"&gsrsearch=filetype:bitmap+{q}&gsrnamespace=6&gsrlimit=3"
+            "&prop=imageinfo&iiprop=url&iiurlwidth=1024&format=json"
+        )
+        req = urllib.request.Request(api_url, headers={"User-Agent": "MultiAgentAIBuilder/1.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        pages = data.get("query", {}).get("pages", {})
+        for page in pages.values():
+            info = page.get("imageinfo", [{}])[0]
+            thumb = info.get("thumburl") or info.get("url")
+            if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
+                return thumb
+    except Exception:
+        pass
+    return None
+
+def make_ai_image_url(prompt: str, width: int = 1024, height: int = 640) -> str:
+    encoded = urllib.parse.quote(prompt)
+    return f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&model=flux&nologo=true"
+
+def resolve_visual(visual_type: str, visual_query: str, width: int = 1024, height: int = 640) -> tuple[str, str]:
+    if visual_type == "real_photo":
+        real_url = fetch_real_photo_url(visual_query)
+        if real_url:
+            return real_url, "Real Photo (Wikimedia Commons)"
+        return make_ai_image_url(f"realistic DSLR photograph of {visual_query}, natural lighting, 8k", width, height), "Photorealistic FLUX (Fallback)"
+    return make_ai_image_url(visual_query, width, height), "Pollinations FLUX AI"
+
+def download_image_bytes(url: str) -> bytes | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "MultiAgentAIBuilder/1.0"})
+        with urllib.request.urlopen(req, timeout=18) as resp:
+            data = resp.read()
+            if len(data) > 1000:
+                return data
+    except Exception:
+        pass
+    return None
+
+async def call_ai(model: str, messages: list[dict], json_mode: bool = False) -> tuple[str, str]:
     models_to_try = [model, MODELS["fallback"]] if USE_FREE_MODELS else [model]
     last_err = None
     for m in models_to_try:
@@ -78,54 +158,62 @@ async def call_ai(model: str, messages: list[dict], json_mode: bool = False) -> 
             res = await client.chat.completions.create(**kwargs)
             content = res.choices[0].message.content
             if content and content.strip():
-                return content
+                actual_model = getattr(res, "model", None) or m
+                return content, actual_model
         except Exception as e:
             last_err = e
             continue
     raise HTTPException(status_code=502, detail=f"OpenRouter error: {last_err}")
 
-def build_pptx(slide_data: dict, file_path: Path) -> None:
+def build_pptx(slide_data: dict, file_path: Path, theme_cfg: dict, img_bytes: bytes | None) -> None:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     blank = prs.slide_layouts[6]
 
-    BG = RGBColor(15, 23, 42)
-    CARD = RGBColor(30, 41, 59)
-    ACCENT = RGBColor(56, 189, 248)
-    WHITE = RGBColor(248, 250, 252)
-    MUTED = RGBColor(148, 163, 184)
+    BG = RGBColor(*theme_cfg["bg"])
+    CARD = RGBColor(*theme_cfg["card"])
+    ACCENT = RGBColor(*theme_cfg["accent"])
+    TEXT = RGBColor(*theme_cfg["text"])
+    MUTED = RGBColor(*theme_cfg["muted"])
 
     # Slide 1: Hero Title Slide
     s0 = prs.slides.add_slide(blank)
     s0.background.fill.solid()
     s0.background.fill.fore_color.rgb = BG
-    bar0 = s0.shapes.add_shape(1, Inches(0.9), Inches(2.2), Inches(1.2), Inches(0.08))
+    bar0 = s0.shapes.add_shape(1, Inches(0.9), Inches(2.0), Inches(1.4), Inches(0.08))
     bar0.fill.solid()
     bar0.fill.fore_color.rgb = ACCENT
     bar0.line.fill.background()
 
-    tb = s0.shapes.add_textbox(Inches(0.9), Inches(2.5), Inches(11.5), Inches(3.2))
+    title_w = Inches(7.2) if img_bytes else Inches(11.5)
+    tb = s0.shapes.add_textbox(Inches(0.9), Inches(2.3), title_w, Inches(3.5))
     tf = tb.text_frame
     tf.word_wrap = True
     p_title = tf.paragraphs[0]
     p_title.text = slide_data.get("title", "Presentation")
-    p_title.font.size = Pt(42)
+    p_title.font.size = Pt(38)
     p_title.font.bold = True
-    p_title.font.color.rgb = WHITE
+    p_title.font.color.rgb = TEXT
 
     p_sub = tf.add_paragraph()
     p_sub.text = slide_data.get("subtitle", "")
-    p_sub.font.size = Pt(22)
+    p_sub.font.size = Pt(20)
     p_sub.font.color.rgb = MUTED
-    p_sub.space_before = Pt(16)
+    p_sub.space_before = Pt(14)
 
-    # Content Slides (skip any accidental duplicate title slide)
+    if img_bytes:
+        try:
+            s0.shapes.add_picture(io.BytesIO(img_bytes), Inches(8.4), Inches(1.5), width=Inches(4.2))
+        except Exception:
+            pass
+
+    # Content Slides
     slides = [
         s for s in slide_data.get("slides", [])
         if "title slide" not in s.get("heading", "").lower()
     ]
-    for idx, slide_info in enumerate(slides, start=2):
+    for slide_info in slides:
         s = prs.slides.add_slide(blank)
         s.background.fill.solid()
         s.background.fill.fore_color.rgb = BG
@@ -135,45 +223,73 @@ def build_pptx(slide_data: dict, file_path: Path) -> None:
         top_bar.fill.fore_color.rgb = ACCENT
         top_bar.line.fill.background()
 
-        hdr = s.shapes.add_textbox(Inches(0.8), Inches(0.55), Inches(11.7), Inches(1.0))
+        hdr = s.shapes.add_textbox(Inches(0.8), Inches(0.55), Inches(11.7), Inches(0.9))
         htf = hdr.text_frame
         htf.word_wrap = True
         hp = htf.paragraphs[0]
         hp.text = slide_info.get("heading", "")
-        hp.font.size = Pt(30)
+        hp.font.size = Pt(28)
         hp.font.bold = True
         hp.font.color.rgb = ACCENT
 
-        card = s.shapes.add_shape(1, Inches(0.8), Inches(1.7), Inches(11.7), Inches(5.0))
+        card = s.shapes.add_shape(1, Inches(0.8), Inches(1.65), Inches(11.7), Inches(5.1))
         card.fill.solid()
         card.fill.fore_color.rgb = CARD
         card.line.fill.background()
 
-        btb = s.shapes.add_textbox(Inches(1.1), Inches(2.0), Inches(11.1), Inches(4.4))
+        btb = s.shapes.add_textbox(Inches(1.1), Inches(1.95), Inches(11.1), Inches(4.5))
         btf = btb.text_frame
         btf.word_wrap = True
         for b_idx, bullet in enumerate(slide_info.get("bullets", [])):
             bp = btf.paragraphs[0] if b_idx == 0 else btf.add_paragraph()
             bp.text = f"•  {bullet}"
-            bp.font.size = Pt(20)
-            bp.font.color.rgb = WHITE
+            bp.font.size = Pt(19)
+            bp.font.color.rgb = TEXT
             bp.space_after = Pt(14)
 
     prs.save(str(file_path))
 
-def build_pdf(doc_data: dict, file_path: Path) -> None:
+def build_pdf(doc_data: dict, file_path: Path, theme_cfg: dict, img_bytes: bytes | None) -> None:
     pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.set_auto_page_break(auto=True, margin=16)
     pdf.add_page()
+
+    # Header banner styled with chosen theme
+    pdf.set_fill_color(*theme_cfg["bg"])
+    pdf.rect(0, 0, 210, 38, "F")
+    pdf.set_fill_color(*theme_cfg["accent"])
+    pdf.rect(0, 38, 210, 2, "F")
+
+    pdf.set_xy(14, 11)
+    pdf.set_text_color(*theme_cfg["text"])
     pdf.set_font("Helvetica", "B", 18)
-    pdf.multi_cell(0, 10, doc_data.get("title", "Document").encode("latin-1", "replace").decode("latin-1"))
-    pdf.ln(4)
+    title_clean = doc_data.get("title", "Document").encode("latin-1", "replace").decode("latin-1")
+    pdf.multi_cell(182, 9, title_clean)
+    pdf.set_y(46)
+
+    if img_bytes:
+        tmp_img = OUTPUT_DIR / f"tmp_{uuid.uuid4().hex[:8]}.jpg"
+        try:
+            tmp_img.write_bytes(img_bytes)
+            pdf.image(str(tmp_img), x=14, w=182)
+            pdf.ln(6)
+        except Exception:
+            pass
+        finally:
+            if tmp_img.exists():
+                tmp_img.unlink()
+
     for sec in doc_data.get("sections", []):
+        pdf.set_x(14)
+        pdf.set_text_color(*theme_cfg["accent"] if sum(theme_cfg["accent"]) < 500 else (30, 64, 175))
         pdf.set_font("Helvetica", "B", 13)
-        pdf.multi_cell(0, 8, sec.get("heading", "").encode("latin-1", "replace").decode("latin-1"))
+        pdf.multi_cell(182, 8, sec.get("heading", "").encode("latin-1", "replace").decode("latin-1"))
+        pdf.set_x(14)
+        pdf.set_text_color(30, 41, 59)
         pdf.set_font("Helvetica", "", 11)
-        pdf.multi_cell(0, 6, sec.get("body", "").encode("latin-1", "replace").decode("latin-1"))
-        pdf.ln(3)
+        pdf.multi_cell(182, 6, sec.get("body", "").encode("latin-1", "replace").decode("latin-1"))
+        pdf.ln(4)
+
     pdf.output(str(file_path))
 
 @app.get("/", response_class=HTMLResponse)
@@ -203,58 +319,147 @@ async def generate(req: BuildRequest):
         raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is missing in Render")
 
     try:
-        plan_raw = await call_ai(
+        router_sys = (
+            "You are Nemotron 3 Ultra, the master AI router. Analyze the user's prompt and decide:\n"
+            "1. 'type': 'website' (web pages/apps), 'ppt' (presentations), 'pdf' (reports/proposals/resumes), "
+            "'animation' (pure animated interactive HTML5 canvas/CSS/SVG scene), or 'image' (standalone photo/picture).\n"
+            "2. 'visual_type': 'real_photo' if real-world photography fits best (nature, people, cities, gadgets, solar farms, medicine), "
+            "or 'ai_art' for illustrations, 3D renders, logos, or sci-fi/creative art.\n"
+            "3. 'visual_query': concise 3-6 word search/generation query for the hero image.\n"
+            "4. 'auto_theme': one of 'dark_navy', 'corporate_light', 'emerald_nature', 'sunset_gold', 'monochrome'.\n"
+            "5. 'use_animation': true or false.\n"
+            "6. 'instruction': detailed build prompt.\n"
+            "Return ONLY valid JSON with keys: type, visual_type, visual_query, auto_theme, use_animation, instruction."
+        )
+        plan_raw, orch_model = await call_ai(
             MODELS["orchestrator"],
-            [
-                {"role": "system", "content": "Classify the request into 'website', 'ppt', or 'pdf' and write a clear instruction. Return ONLY valid JSON: {\"type\": \"website|ppt|pdf\", \"instruction\": \"...\"}"},
-                {"role": "user", "content": req.prompt},
-            ],
+            [{"role": "system", "content": router_sys}, {"role": "user", "content": req.prompt}],
             json_mode=True,
         )
         plan = extract_json(plan_raw)
         task_type = plan.get("type", "website")
+        visual_type = plan.get("visual_type", "ai_art")
+        visual_query = plan.get("visual_query", req.prompt[:60])
+        use_animation = bool(plan.get("use_animation", True))
         instruction = plan.get("instruction", req.prompt)
+
+        chosen_theme_key = req.theme if req.theme in THEMES else plan.get("auto_theme", "dark_navy")
+        if chosen_theme_key not in THEMES:
+            chosen_theme_key = "dark_navy"
+        theme_cfg = THEMES[chosen_theme_key]
         file_id = uuid.uuid4().hex[:10]
 
-        if task_type == "website":
-            html_raw = await call_ai(
+        # Standalone Image / Real Photo Request
+        if task_type == "image":
+            img_url, visual_engine = resolve_visual(visual_type, visual_query, 1024, 1024)
+            return {
+                "task_type": "image",
+                "image_url": img_url,
+                "visual_type": visual_type,
+                "theme_name": theme_cfg["name"],
+                "models_used": {
+                    "orchestrator": orch_model,
+                    "builder": "Direct Visual Pipeline",
+                    "visuals": visual_engine,
+                },
+            }
+
+        # Website or Interactive Animation Request
+        if task_type in ("website", "animation"):
+            hero_url, visual_engine = resolve_visual(visual_type, visual_query, 1200, 675)
+            anim_note = (
+                "Include smooth CSS @keyframes entrance animations, floating/pulse effects, hover transitions, and interactive JS motion."
+                if (use_animation or task_type == "animation")
+                else "Keep layout clean and responsive."
+            )
+            sys_prompt = (
+                f"Return a complete, single-file responsive HTML document with embedded CSS and JS. "
+                f"Use this exact color palette: background {theme_cfg['hex_bg']}, cards {theme_cfg['hex_card']}, "
+                f"accent {theme_cfg['hex_accent']}, text {theme_cfg['hex_text']}. "
+                f"Embed this hero visual URL inside an <img> tag with object-fit:cover: {hero_url} . "
+                f"{anim_note} Output ONLY raw HTML with no markdown fences."
+            )
+            html_raw, builder_model = await call_ai(
                 MODELS["website"],
-                [
-                    {"role": "system", "content": "Return a complete, single-file responsive HTML document with embedded CSS and JS. Output ONLY raw HTML with no markdown fences."},
-                    {"role": "user", "content": instruction},
-                ],
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": instruction}],
             )
             html_code = strip_fences(html_raw)
-            filename = f"site_{file_id}.html"
+            filename = f"app_{file_id}.html"
             (OUTPUT_DIR / filename).write_text(html_code, encoding="utf-8")
-            return {"task_type": "website", "html": html_code, "download_url": f"/download/{filename}"}
+            return {
+                "task_type": "website",
+                "html": html_code,
+                "download_url": f"/download/{filename}",
+                "theme_name": theme_cfg["name"],
+                "models_used": {
+                    "orchestrator": orch_model,
+                    "builder": builder_model,
+                    "visuals": visual_engine,
+                },
+            }
 
+        # PPT Presentation Request (with auto-embedded real photo or AI art)
         if task_type == "ppt":
-            ppt_raw = await call_ai(
+            img_url, visual_engine = resolve_visual(visual_type, visual_query, 960, 720)
+            img_bytes = download_image_bytes(img_url)
+            ppt_raw, builder_model = await call_ai(
                 MODELS["ppt_pdf"],
                 [
-                    {"role": "system", "content": "Generate presentation content as ONLY valid JSON (do NOT include a Title Slide inside slides[] and never use [Your Name] placeholders): {\"title\": \"...\", \"subtitle\": \"...\", \"slides\": [{\"heading\": \"...\", \"bullets\": [\"...\"]}]}"},
+                    {
+                        "role": "system",
+                        "content": (
+                            "Generate presentation content as ONLY valid JSON (do NOT include a Title Slide inside slides[] and never use [Your Name] placeholders): "
+                            "{\"title\": \"...\", \"subtitle\": \"...\", \"slides\": [{\"heading\": \"...\", \"bullets\": [\"...\"]}]}"
+                        ),
+                    },
                     {"role": "user", "content": instruction},
                 ],
                 json_mode=True,
             )
             slide_data = extract_json(ppt_raw)
             filename = f"deck_{file_id}.pptx"
-            build_pptx(slide_data, OUTPUT_DIR / filename)
-            return {"task_type": "ppt", "slides": slide_data, "download_url": f"/download/{filename}"}
+            build_pptx(slide_data, OUTPUT_DIR / filename, theme_cfg, img_bytes)
+            return {
+                "task_type": "ppt",
+                "slides": slide_data,
+                "preview_image": img_url,
+                "download_url": f"/download/{filename}",
+                "theme_name": theme_cfg["name"],
+                "models_used": {
+                    "orchestrator": orch_model,
+                    "builder": builder_model,
+                    "visuals": visual_engine,
+                },
+            }
 
-        pdf_raw = await call_ai(
+        # PDF Document Request (with auto-embedded real photo or AI art)
+        img_url, visual_engine = resolve_visual(visual_type, visual_query, 1024, 512)
+        img_bytes = download_image_bytes(img_url)
+        pdf_raw, builder_model = await call_ai(
             MODELS["ppt_pdf"],
             [
-                {"role": "system", "content": "Generate document content as ONLY valid JSON: {\"title\": \"...\", \"sections\": [{\"heading\": \"...\", \"body\": \"...\"}]}"},
+                {
+                    "role": "system",
+                    "content": "Generate document content as ONLY valid JSON: {\"title\": \"...\", \"sections\": [{\"heading\": \"...\", \"body\": \"...\"}]}",
+                },
                 {"role": "user", "content": instruction},
             ],
             json_mode=True,
         )
         doc_data = extract_json(pdf_raw)
         filename = f"doc_{file_id}.pdf"
-        build_pdf(doc_data, OUTPUT_DIR / filename)
-        return {"task_type": "pdf", "download_url": f"/download/{filename}"}
+        build_pdf(doc_data, OUTPUT_DIR / filename, theme_cfg, img_bytes)
+        return {
+            "task_type": "pdf",
+            "preview_image": img_url,
+            "download_url": f"/download/{filename}",
+            "theme_name": theme_cfg["name"],
+            "models_used": {
+                "orchestrator": orch_model,
+                "builder": builder_model,
+                "visuals": visual_engine,
+            },
+        }
 
     except HTTPException:
         raise
