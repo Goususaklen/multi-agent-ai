@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from openai import AsyncOpenAI
 from pptx import Presentation
@@ -25,6 +25,7 @@ client = AsyncOpenAI(
     api_key=os.environ.get("OPENROUTER_API_KEY", ""),
 )
 
+BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = Path("/tmp/generated_files")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 USE_FREE_MODELS = os.environ.get("USE_FREE_MODELS", "true").lower() == "true"
@@ -81,6 +82,13 @@ def build_pdf(doc_data: dict, file_path: Path) -> None:
         pdf.multi_cell(0, 6, sec.get("body", "").encode("latin-1", "replace").decode("latin-1"))
         pdf.ln(3)
     pdf.output(str(file_path))
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    html_file = BASE_DIR / "index.html"
+    if not html_file.exists():
+        return HTMLResponse("<h1>index.html missing</h1>", status_code=404)
+    return HTMLResponse(html_file.read_text(encoding="utf-8"))
 
 @app.get("/health")
 def health():

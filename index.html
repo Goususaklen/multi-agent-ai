@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Multi-Agent AI Builder</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #131a2a;
+      --border: #243049;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    h1 { font-size: 1.35rem; margin: 0; }
+    .badge { font-size: 0.8rem; padding: 5px 10px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+    .dot.online { background: var(--ok); }
+    .dot.offline { background: var(--err); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; }
+    textarea { width: 100%; background: #090d16; color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; font-size: 0.95rem; min-height: 110px; resize: vertical; }
+    .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    button { background: var(--accent); color: #fff; border: none; border-radius: 10px; padding: 11px 16px; font-weight: 600; font-size: 0.92rem; cursor: pointer; }
+    button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .chip { background: #182236; color: var(--muted); border: 1px solid var(--border); padding: 6px 11px; border-radius: 999px; font-size: 0.8rem; cursor: pointer; }
+    .chip:hover { color: var(--text); border-color: var(--accent); }
+    iframe { width: 100%; height: 460px; border: 1px solid var(--border); border-radius: 10px; background: #fff; margin-top: 12px; }
+    .slide-box { background: #090d16; border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-top: 10px; }
+    .slide-box h3 { margin: 0 0 6px; font-size: 1rem; color: #93c5fd; }
+    .slide-box ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 0.9rem; }
+    .status-msg { font-size: 0.88rem; color: var(--muted); margin-top: 10px; }
+    .error-msg { color: #fca5a5; background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.35); padding: 10px; border-radius: 10px; margin-top: 10px; font-size: 0.88rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Multi-Agent AI Builder</h1>
+      <div class="badge"><span id="statusDot" class="dot"></span><span id="statusText">Checking AI...</span></div>
+    </header>
+
+    <div class="card">
+      <div class="chips">
+        <span class="chip" onclick="useTemplate('Build a modern dark-mode portfolio website for an AI developer with projects and contact form.')">Website / App</span>
+        <span class="chip" onclick="useTemplate('Create a 6-slide pitch deck PPT on how solar energy powers smart agriculture.')">PPT Deck (.pptx)</span>
+        <span class="chip" onclick="useTemplate('Generate a clean 1-page PDF project proposal for an IoT Smart Room Controller.')">PDF Report (.pdf)</span>
+      </div>
+
+      <label for="prompt">What should Nemotron 3 Ultra build?</label>
+      <textarea id="prompt" placeholder="Describe your website, app, presentation, or PDF document..."></textarea>
+
+      <div class="row">
+        <button id="buildBtn" onclick="generateBuild()">Build Now</button>
+      </div>
+      <div id="statusMsg" class="status-msg"></div>
+      <div id="errorBox" class="error-msg" style="display:none;"></div>
+    </div>
+
+    <div id="outputCard" class="card" style="display:none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <strong id="outputTitle">Output Ready</strong>
+        <a id="downloadLink" href="#" target="_blank" style="text-decoration:none;">
+          <button type="button">Download File</button>
+        </a>
+      </div>
+      <div id="outputBody"></div>
+    </div>
+  </div>
+
+  <script>
+    const BASE_URL = window.location.origin;
+
+    function useTemplate(text) {
+      document.getElementById("prompt").value = text;
+    }
+
+    async function checkStatus() {
+      const dot = document.getElementById("statusDot");
+      const txt = document.getElementById("statusText");
+      try {
+        const res = await fetch(`${BASE_URL}/health`);
+        if (!res.ok) throw new Error("Offline");
+        const data = await res.json();
+        dot.className = "dot online";
+        txt.textContent = data.free_mode ? "Online (Free Models)" : "Online (Pro Models)";
+      } catch (e) {
+        dot.className = "dot offline";
+        txt.textContent = "Server offline";
+      }
+    }
+
+    async function generateBuild() {
+      const prompt = document.getElementById("prompt").value.trim();
+      const btn = document.getElementById("buildBtn");
+      const statusMsg = document.getElementById("statusMsg");
+      const errorBox = document.getElementById("errorBox");
+      const outputCard = document.getElementById("outputCard");
+      const outputBody = document.getElementById("outputBody");
+      const downloadLink = document.getElementById("downloadLink");
+
+      if (!prompt) return;
+      errorBox.style.display = "none";
+      outputCard.style.display = "none";
+      btn.disabled = true;
+      statusMsg.textContent = "Nemotron 3 Ultra is assigning work to specialist AI...";
+
+      try {
+        const res = await fetch(`${BASE_URL}/generate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt })
+        });
+
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`Server error (${res.status}): ${errText}`);
+        }
+
+        const data = await res.json();
+        downloadLink.href = `${BASE_URL}${data.download_url}`;
+        outputBody.innerHTML = "";
+
+        if (data.task_type === "website") {
+          document.getElementById("outputTitle").textContent = "Live Website Preview";
+          const iframe = document.createElement("iframe");
+          iframe.srcdoc = data.html;
+          outputBody.appendChild(iframe);
+        } else if (data.task_type === "ppt") {
+          document.getElementById("outputTitle").textContent = `PPT Ready: ${data.slides.title || "Presentation"}`;
+          (data.slides.slides || []).forEach((s, i) => {
+            const div = document.createElement("div");
+            div.className = "slide-box";
+            div.innerHTML = `<h3>Slide ${i + 1}: ${s.heading || ""}</h3><ul>${(s.bullets || []).map(b => `<li>${b}</li>`).join("")}</ul>`;
+            outputBody.appendChild(div);
+          });
+        } else {
+          document.getElementById("outputTitle").textContent = "PDF Document Ready";
+          outputBody.innerHTML = `<p class="status-msg">Click <strong>Download File</strong> above to save your PDF.</p>`;
+        }
+
+        outputCard.style.display = "block";
+        statusMsg.textContent = "Done!";
+      } catch (err) {
+        errorBox.textContent = err.message;
+        errorBox.style.display = "block";
+        statusMsg.textContent = "";
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    checkStatus();
+  </script>
+</body>
+</html>
