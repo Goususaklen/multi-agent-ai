@@ -28,7 +28,7 @@
     .dot.offline { background: var(--err); }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; margin-bottom: 16px; }
     label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; }
-    textarea, select { width: 100%; background: #090d16; color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; font-size: 0.95rem; }
+    textarea, select, input[type="password"] { width: 100%; background: #090d16; color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; font-size: 0.95rem; }
     textarea { min-height: 105px; resize: vertical; }
     .row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
     button { background: var(--accent); color: #fff; border: none; border-radius: 10px; padding: 11px 18px; font-weight: 600; font-size: 0.92rem; cursor: pointer; }
@@ -67,6 +67,11 @@
       <label for="prompt">Describe anything (Website, App, PPT, PDF, Animation, Real Photo, or AI Picture)</label>
       <textarea id="prompt" placeholder="Type your idea—Nemotron 3 Ultra will automatically pick the format, visuals, animations, and specialist AI..."></textarea>
 
+      <div style="margin-top:12px;">
+        <label for="accessToken">Access Token</label>
+        <input id="accessToken" type="password" placeholder="Access Token (required)" autocomplete="off" />
+      </div>
+
       <div class="row">
         <div style="flex:1; min-width:190px;">
           <label for="themeSelect">Color Theme</label>
@@ -103,6 +108,17 @@
 
   <script>
     const BASE_URL = window.location.origin;
+    const tokenInput = document.getElementById("accessToken");
+    const savedToken = sessionStorage.getItem("accessToken");
+    if (savedToken) tokenInput.value = savedToken;
+    tokenInput.addEventListener("input", () => {
+      const val = tokenInput.value.trim();
+      if (val) {
+        sessionStorage.setItem("accessToken", val);
+      } else {
+        sessionStorage.removeItem("accessToken");
+      }
+    });
 
     function useTemplate(text) {
       document.getElementById("prompt").value = text;
@@ -158,12 +174,21 @@
       statusMsg.textContent = "Nemotron 3 Ultra is selecting models, theme, animations & visuals...";
 
       try {
+        const token = tokenInput.value.trim();
+        const headers = { "Content-Type": "application/json" };
+        if (token) headers["X-Access-Token"] = token;
         const res = await fetch(`${BASE_URL}/generate`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ prompt, theme })
         });
 
+        if (res.status === 401) {
+          throw new Error("Invalid or missing Access Token");
+        }
+        if (res.status === 503) {
+          throw new Error("Server ACCESS_TOKEN is not configured");
+        }
         if (!res.ok) {
           const errText = await res.text();
           throw new Error(`Server error (${res.status}): ${errText}`);

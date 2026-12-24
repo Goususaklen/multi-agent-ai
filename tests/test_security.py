@@ -1,3 +1,4 @@
+import asyncio
 import io
 import os
 import re
@@ -105,13 +106,66 @@ def _install_stubs():
         sys.modules["pptx.dml"] = dml
         sys.modules["pptx.dml.color"] = color
 
+    if "httpx" not in sys.modules:
+        httpx = types.ModuleType("httpx")
+
+        class Response:
+            def __init__(self, status_code=200, headers=None, content=b"", chunks=None):
+                self.status_code = status_code
+                self.headers = headers or {}
+                self._chunks = chunks if chunks is not None else [content]
+
+            async def aiter_bytes(self):
+                for chunk in self._chunks:
+                    yield chunk
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class Request:
+            def __init__(self, method, url, headers=None):
+                self.method = method
+                self.url = url
+                self.headers = headers or {}
+
+        class MockTransport:
+            def __init__(self, handler):
+                self.handler = handler
+
+        class AsyncClient:
+            def __init__(self, transport=None, **kwargs):
+                self.transport = transport
+
+            def stream(self, method, url, headers=None, timeout=None):
+                return self.transport.handler(Request(method, url, headers=headers))
+
+            async def get(self, url, headers=None, timeout=None):
+                return self.transport.handler(Request("GET", url, headers=headers))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        httpx.Response = Response
+        httpx.Request = Request
+        httpx.MockTransport = MockTransport
+        httpx.AsyncClient = AsyncClient
+        sys.modules["httpx"] = httpx
+
     if "fpdf" not in sys.modules:
         fpdf = types.ModuleType("fpdf")
         fpdf.FPDF = object
         sys.modules["fpdf"] = fpdf
 
 
-_install_stubs()
+if os.environ.get("CI_NO_STUBS") != "1":
+    _install_stubs()
+import httpx
 from fastapi import HTTPException
 with mock.patch.object(Path, "mkdir", return_value=None):
     import main as app_main
@@ -125,6 +179,21 @@ class TestMultiAgentAISecurity(unittest.TestCase):
         self.assertNotRegex(html, re.compile(r'div\.innerHTML\s*=\s*`<h3>Slide'))
         self.assertIn("h3.textContent =", html)
         self.assertIn("li.textContent = b", html)
+        self.assertIn('id="accessToken"', html)
+        self.assertIn("sessionStorage", html)
+        self.assertNotIn("localStorage", html)
+        self.assertIn("X-Access-Token", html)
+
+    def test_sanitize_pdf_text_and_allowed_image_hosts(self):
+        raw = "EV Report — ₹600 • “Smart” Test’s ‘plan’ – €50 £20 × 2 → ok…\u00a0end"
+        cleaned = app_main._sanitize_pdf_text(raw)
+        self.assertEqual(cleaned, "EV Report - INR 600 * \"Smart\" Test's 'plan' - EUR 50 GBP 20 x 2 -> ok... end")
+        self.assertTrue(app_main._is_allowed_image_url("https://upload.wikimedia.org/wikipedia/commons/a.jpg"))
+        self.assertTrue(app_main._is_allowed_image_url("https://commons.wikimedia.org/w/api.php"))
+        self.assertTrue(app_main._is_allowed_image_url("https://image.pollinations.ai/prompt/cat"))
+        self.assertFalse(app_main._is_allowed_image_url("http://upload.wikimedia.org/a.jpg"))
+        self.assertFalse(app_main._is_allowed_image_url("https://evil.example/a.jpg"))
+        self.assertFalse(app_main._is_allowed_image_url("https://user:pass@upload.wikimedia.org/a.jpg"))
 
     def test_auth_helper_fails_closed_and_validates_token(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -196,34 +265,32 @@ class TestMultiAgentAISecurity(unittest.TestCase):
                     self.assertEqual(ctx.exception.status_code, 400)
 
     def test_download_image_bytes_cap(self):
-        class FakeResp:
-            def __init__(self, payload: bytes, headers=None):
-                self._buf = io.BytesIO(payload)
-                self.headers = headers or {}
-
-            def read(self, n=-1):
-                return self._buf.read(n)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
         oversized = b"a" * (app_main.MAX_IMAGE_BYTES + 1024)
-        with mock.patch.object(app_main.urllib.request, "urlopen", return_value=FakeResp(oversized)):
-            self.assertIsNone(app_main.download_image_bytes("https://example.com/big.jpg"))
-
-        with mock.patch.object(
-            app_main.urllib.request,
-            "urlopen",
-            return_value=FakeResp(b"small", headers={"Content-Length": str(app_main.MAX_IMAGE_BYTES + 1)}),
-        ):
-            self.assertIsNone(app_main.download_image_bytes("https://example.com/hdr-big.jpg"))
-
         ok_bytes = b"x" * 2048
-        with mock.patch.object(app_main.urllib.request, "urlopen", return_value=FakeResp(ok_bytes)):
-            self.assertEqual(app_main.download_image_bytes("https://example.com/ok.jpg"), ok_bytes)
+
+        def handler(request):
+            url = str(request.url)
+            if "big.jpg" in url:
+                return httpx.Response(200, content=oversized)
+            if "hdr-big.jpg" in url:
+                return httpx.Response(
+                    200,
+                    headers={"Content-Length": str(app_main.MAX_IMAGE_BYTES + 1)},
+                    content=b"small",
+                )
+            return httpx.Response(200, content=ok_bytes)
+
+        async def _run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                self.assertIsNone(await app_main.download_image_bytes("https://evil.example/ok.jpg", http_client=client))
+                self.assertIsNone(await app_main.download_image_bytes("https://upload.wikimedia.org/big.jpg", http_client=client))
+                self.assertIsNone(await app_main.download_image_bytes("https://upload.wikimedia.org/hdr-big.jpg", http_client=client))
+                self.assertEqual(
+                    await app_main.download_image_bytes("https://upload.wikimedia.org/ok.jpg", http_client=client),
+                    ok_bytes,
+                )
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
