@@ -184,6 +184,7 @@
           document.getElementById("outputTitle").textContent = "Live Animated Website / App";
           downloadLink.href = `${BASE_URL}${data.download_url}`;
           const iframe = document.createElement("iframe");
+          iframe.setAttribute("sandbox", "allow-scripts");
           iframe.srcdoc = data.html;
           outputBody.appendChild(iframe);
         } else if (data.task_type === "ppt") {
@@ -199,7 +200,16 @@
           (data.slides.slides || []).forEach((s, i) => {
             const div = document.createElement("div");
             div.className = "slide-box";
-            div.innerHTML = `<h3>Slide ${i + 1}: ${s.heading || ""}</h3><ul>${(s.bullets || []).map(b => `<li>${b}</li>`).join("")}</ul>`;
+            const h3 = document.createElement("h3");
+            h3.textContent = `Slide ${i + 1}: ${s.heading || ""}`;
+            const ul = document.createElement("ul");
+            (s.bullets || []).forEach(b => {
+              const li = document.createElement("li");
+              li.textContent = b;
+              ul.appendChild(li);
+            });
+            div.appendChild(h3);
+            div.appendChild(ul);
             outputBody.appendChild(div);
           });
         } else {

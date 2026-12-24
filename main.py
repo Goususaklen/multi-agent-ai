@@ -1,12 +1,15 @@
+import hmac
 import io
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections import defaultdict
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
@@ -18,12 +21,99 @@ from fpdf import FPDF
 
 app = FastAPI(title="Multi-Agent AI Builder API")
 
+DEFAULT_CORS_ORIGINS = [
+    "https://multi-agent-ai-h08f.onrender.com",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
+_raw_cors = os.environ.get("CORS_ORIGINS", "").strip()
+ALLOWED_ORIGINS = (
+    [o.strip() for o in _raw_cors.split(",") if o.strip()]
+    if _raw_cors
+    else DEFAULT_CORS_ORIGINS
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Access-Token"],
 )
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+GENERATE_RATE_LIMIT_MAX = 10
+GENERATE_RATE_LIMIT_WINDOW_SEC = 60
+_generate_rate_buckets = defaultdict(list)
+
+def _verify_access_token(x_access_token: str | None, authorization: str | None) -> None:
+    expected = os.environ.get("ACCESS_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="ACCESS_TOKEN is not configured")
+    provided = (x_access_token or "").strip()
+    if not provided and authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            provided = parts[1].strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+def _check_generate_rate_limit(client_ip: str) -> bool:
+    now = time.time()
+    recent = [t for t in _generate_rate_buckets[client_ip] if now - t < GENERATE_RATE_LIMIT_WINDOW_SEC]
+    if len(recent) >= GENERATE_RATE_LIMIT_MAX:
+        _generate_rate_buckets[client_ip] = recent
+        return False
+    recent.append(now)
+    _generate_rate_buckets[client_ip] = recent
+    return True
+
+def _cleanup_old_outputs(max_age_sec: int = 3600, max_files: int = 50) -> int:
+    now = time.time()
+    removed = 0
+    remaining = []
+    for entry in OUTPUT_DIR.iterdir():
+        try:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            mtime = entry.stat().st_mtime
+            if now - mtime > max_age_sec:
+                entry.unlink()
+                removed += 1
+            else:
+                remaining.append((mtime, entry))
+        except OSError:
+            continue
+    if len(remaining) > max_files:
+        remaining.sort(key=lambda item: item[0])
+        for _, entry in remaining[: len(remaining) - max_files]:
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+def _resolve_output_file(filename: str) -> Path:
+    if not filename or filename != Path(filename).name or not re.fullmatch(r"[A-Za-z0-9._-]+", filename) or ".." in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    base = OUTPUT_DIR.resolve()
+    candidate = (OUTPUT_DIR / filename).resolve()
+    if not candidate.is_relative_to(base):
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    return candidate
+
+def _download_media_type(file_path: Path) -> str | None:
+    if file_path.suffix.lower() in (".html", ".htm", ".svg", ".xhtml"):
+        return "application/octet-stream"
+    return None
 
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",
@@ -132,11 +222,29 @@ def resolve_visual(visual_type: str, visual_query: str, width: int = 1024, heigh
         return make_ai_image_url(f"realistic DSLR photograph of {visual_query}, natural lighting, 8k", width, height), "Photorealistic FLUX (Fallback)"
     return make_ai_image_url(visual_query, width, height), "Pollinations FLUX AI"
 
-def download_image_bytes(url: str) -> bytes | None:
+def download_image_bytes(url: str, max_bytes: int = MAX_IMAGE_BYTES) -> bytes | None:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "MultiAgentAIBuilder/1.0"})
         with urllib.request.urlopen(req, timeout=18) as resp:
-            data = resp.read()
+            headers = getattr(resp, "headers", None)
+            content_length = headers.get("Content-Length") if headers else None
+            if content_length:
+                try:
+                    if int(content_length) > max_bytes:
+                        return None
+                except ValueError:
+                    return None
+            chunks = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                chunks.append(chunk)
+            data = b"".join(chunks)
             if len(data) > 1000:
                 return data
     except Exception:
@@ -305,14 +413,33 @@ def health():
 
 @app.get("/download/{filename}")
 def download_file(filename: str):
-    safe_name = Path(filename).name
-    file_path = OUTPUT_DIR / safe_name
-    if not file_path.exists():
+    file_path = _resolve_output_file(filename)
+    if not file_path.is_file():
         raise HTTPException(status_code=404, detail="File expired or not found")
-    return FileResponse(path=file_path, filename=safe_name)
+    safe_name = file_path.name
+    kwargs = {
+        "path": file_path,
+        "filename": safe_name,
+        "headers": {
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    }
+    media_type = _download_media_type(file_path)
+    if media_type:
+        kwargs["media_type"] = media_type
+    return FileResponse(**kwargs)
 
 @app.post("/generate")
-async def generate(req: BuildRequest):
+async def generate(req: BuildRequest, request: Request):
+    _verify_access_token(
+        request.headers.get("X-Access-Token"),
+        request.headers.get("Authorization"),
+    )
+    client_ip = request.client.host if request.client else "unknown"
+    if not _check_generate_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
+    _cleanup_old_outputs(max_age_sec=3600, max_files=50)
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
     if not os.environ.get("OPENROUTER_API_KEY"):
